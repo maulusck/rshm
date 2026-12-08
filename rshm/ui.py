@@ -1094,7 +1094,7 @@ class App:
             raise OSError(f"{at}: is a directory")
         if old and not s.confirm(f"overwrite {posixpath.basename(at)}? (y/N)"):
             return
-        skipped = []
+        skipped, changed = [], []
 
         def body():  # built here (on this machine, as NAME.rshm-part), then into place; a host's copy goes over after
             total = s.measure(p.fs, p.cwd, items)[0]
@@ -1105,7 +1105,7 @@ class App:
 
             def run(tick):  # ponytail: a dropped link starts the archive over; resume needs an appendable format
                 tick.skipped.clear()
-                pack(p.fs, p.cwd, items, out, tick)
+                changed[:] = pack(p.fs, p.cwd, items, out, tick)
                 skipped[:] = tick.skipped
             try:
                 more = s.xfer(run, s.doing, total, [p.fs])
@@ -1117,7 +1117,8 @@ class App:
                 with contextlib.suppress(OSError):
                     os.unlink(out)
                 d and shutil.rmtree(d, ignore_errors=True)
-            return more + (f"; {many(len(skipped), 'pipe, socket or device')} left out" if skipped else "")
+            return (more + (f"; {many(len(skipped), 'pipe, socket or device')} left out" if skipped else "")
+                    + (f"; {many(len(changed), 'file')} changed as read (packed as found)" if changed else ""))
         try:
             s.op("pack", f"{what} into {o.fs.name}:{at}", body)
         finally:

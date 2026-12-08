@@ -31,7 +31,8 @@ like a shell line, `Tab` completes paths here or on a host (`Shift+Tab` back), `
   `u` where newer.
 - **Archives** (zip, jar, tar, tar.gz, tar.bz2, tar.xz, and one file as .gz .bz2 .xz): `Enter` browses one, `F5` copies out of it. `P` packs the
   marked entries into the other pane, the kind by the name you give; on an archive, `P` unpacks it there (one entry
-  at its top lands as itself, more go into a folder named after it). Corruption is reported, never passed on.
+  at its top lands as itself, more go into a folder named after it). Corruption is reported, never passed on. Files changing
+  as they are packed are packed as tar would: one gone is left out, one cut short kept as found, each said.
 - **Links**: a link to a directory opens under its own name; `..` goes back where you came from, as `cd` does.
 - **Long operations** show after half a second: progress, speed, time left. `Space` pauses, `Esc` stops.
 - **Logins**: one per host, shared by both panes and all transfers. ssh asks on the terminal (keys, agent, passwords,

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Offline check of everything but the screen and ssh itself. Copies run against a real sftp-server (the binary
 OpenSSH runs server-side), talked to directly: no network, no sshd."""
-import curses, io, os, pwd, re, shutil, signal, subprocess, sys, tarfile, tempfile, time, types, zipfile
+import contextlib, curses, io, os, pwd, re, shutil, signal, subprocess, sys, tarfile, tempfile, time, types, zipfile
 from pathlib import Path
 
 from rshm import config, edit, fs, screen, sftp, ssh, ui, view
@@ -568,6 +568,51 @@ for ext in fs.ARCHIVES:
     pa.close()
     with zipfile.ZipFile(d / "re.zip") as zf:
         assert zf.read("sub/a.txt") == b"AAA" and zf.getinfo("sub/").is_dir()
+class Live(fs.Local):  # a folder changing as it's packed: a file deleted once listed, one shrinking as it's read
+    def read(s, p, off, size):
+        if p.endswith("gone.txt"):
+            raise FileNotFoundError(2, "No such file or directory", p)
+        it = super().read(p, off, size)
+        if p.endswith("big.bin"):
+            yield next(it)
+            raise fs.Shrank(f"{p}: file shrank while being read")
+        yield from it
+live = d / "live"
+live.mkdir()
+for n, b in (("gone.txt", b"x"), ("big.bin", os.urandom(300_000)), ("ok.txt", b"ok")):
+    (live / n).write_bytes(b)
+for ext in (".tar", ".tar.gz", ".zip"):  # packed as tar does it: the archive kept, what changed said, never a failure
+    tick = lambda p, at: None
+    tick.skipped, out = [], str(d / f"live{ext}")
+    got = fs.pack(Live(), str(d), [("live", fs.Local().stat(str(live)))], out, tick)
+    assert sorted(got) == [str(live / "big.bin"), str(live / "gone.txt")], (ext, got)
+    pa = fs.Archive(out, "l")
+    assert sorted(n for n, _ in pa.listdir("/live")) == ["big.bin", "ok.txt"], ext  # the one gone: left out
+    big = b"".join(pa.read("/live/big.bin", 0, pa.stat("/live/big.bin")["size"]))
+    assert big == (live / "big.bin").read_bytes()[:fs.CHUNK] + bytes(len(big) - fs.CHUNK), ext  # as found (tar: padded)
+    assert b"".join(pa.read("/live/ok.txt", 0, 2)) == b"ok"
+    pa.close()
+Live.read = lambda s, p, off, size: (_ for _ in ()).throw(PermissionError(13, "Permission denied", p))
+try:  # any other error is one: said, never packed as changed
+    fs.pack(Live(), str(d), [("live", fs.Local().stat(str(live)))], str(d / "no.tar"), tick)
+    raise AssertionError("an unreadable file packed as changed")
+except PermissionError:
+    pass
+scandir = os.scandir  # a name listed, then deleted before its attributes are read: not there, never an error
+
+
+class Gone:
+    name = "vanished"
+
+    def stat(s, **k):
+        raise FileNotFoundError(2, "No such file or directory", s.name)
+
+
+os.scandir = lambda p: contextlib.nullcontext([*scandir(p), Gone()])
+try:
+    assert sorted(n for n, _ in fs.Local().listdir(str(live))) == ["big.bin", "gone.txt", "ok.txt"]
+finally:
+    os.scandir = scandir
 for ext in fs.SINGLE:  # x.gz, x.bz2, x.xz: one file, packed, browsed and read as the file it holds; damage reported
     out, tick.skipped = str(d / f"big.bin{ext}"), []
     fs.pack(fs.Local(), str(src), [("big.bin", fs.Local().stat(str(src / "big.bin")))], out, tick)
@@ -756,7 +801,6 @@ for at, dst in (("mkdir", "new"), ("chattr", "new2"), (None, "real.txt")):  # a 
         assert isinstance(e, ConnectionError) == bool(at), e
 
 # the command line: errors before any screen; the single file it writes of itself
-import contextlib  # noqa: E402
 from rshm import __main__ as cli  # noqa: E402
 
 

@@ -18,7 +18,7 @@ import bz2, contextlib, functools, grp, gzip, itertools, lzma, os, posixpath, pw
 import zipfile, zlib
 from collections import defaultdict
 
-from .sftp import CHUNK, SFTP
+from .sftp import CHUNK, SFTP, Shrank
 from .ssh import argv, connect
 
 PART = ".rshm-part"  # a file in transit: resumed from, renamed into place once complete
@@ -101,9 +101,12 @@ class Local:
     def stat(s, p, follow=True):
         return attrs(os.stat(p) if follow else os.lstat(p))
 
-    def listdir(s, d):
+    def listdir(s, d):  # an entry gone between its name and its attributes (a busy folder) isn't there: left out
+        def found(e):
+            with contextlib.suppress(FileNotFoundError):
+                return e.name, attrs(e.stat(follow_symlinks=False))
         with os.scandir(d) as it:
-            return [(e.name, attrs(e.stat(follow_symlinks=False))) for e in it]
+            return [x for x in map(found, it) if x]
 
     def readlink(s, p):
         return os.readlink(p)
@@ -149,7 +152,7 @@ class Local:
             while off < size:
                 b = f.read(min(CHUNK, size - off))
                 if not b:
-                    raise OSError(f"{p}: file shrank while being read")
+                    raise Shrank(f"{p}: file shrank while being read")
                 off += len(b)
                 yield b
 
@@ -381,35 +384,46 @@ def walk(fs, d, rel=""):  # every entry under d, as (path relative to d, attrs, 
             yield from walk(fs, d, join(rel, n) if rel else n)
 
 
-class Stream:  # chunks as a file to read from: what tarfile takes a member's content as
-    def __init__(s, chunks):
-        s.it, s.buf = chunks, b""
+class Stream:  # chunks as a file to read from: what tarfile takes a member's content as, the size its header says
+    def __init__(s, chunks):  # (it reads exactly that): zeros after a file that shrank, as GNU tar pads one
+        s.it, s.buf = itertools.chain(chunks, itertools.repeat(bytes(CHUNK))), b""
 
-    def read(s, n=-1):
-        while (n < 0 or len(s.buf) < n) and (b := next(s.it, None)):
-            s.buf += b
-        out, s.buf = (s.buf, b"") if n < 0 else (s.buf[:n], s.buf[n:])
+    def read(s, n):
+        while len(s.buf) < n:
+            s.buf += next(s.it)
+        out, s.buf = s.buf[:n], s.buf[n:]
         return out
 
 
 def pack(src, d, items, out, tick):  # items (names in folder d of src, trees whole) into a new archive at local path
     """out, its kind by its name (ARCHIVES), paths inside as the names given. Mode, times and links kept, as in a
-    copy; pipes, sockets and devices go to tick.skipped, files in transit stay out. tick(path, at): bytes read."""
-    name = out.removesuffix(PART)  # (written as NAME.rshm-part)
+    copy; pipes, sockets and devices go to tick.skipped, files in transit stay out. tick(path, at): bytes read.
+    -> the files that changed as they were read, as tar says them: gone by then (left out), or shorter (as found)"""
+    name, changed = out.removesuffix(PART), []  # (written as NAME.rshm-part)
 
-    def content(p, size):  # the file's bytes, read with progress
+    def content(p, size):  # the file's bytes as listed (one grown since: its first size bytes), read with progress
         at = 0
-        for c in src.read(p, 0, size):
-            at += len(c)
-            tick(p, at)
-            yield c
+        try:
+            for c in src.read(p, 0, size):
+                at += len(c)
+                tick(p, at)
+                yield c
+        except Shrank:  # cut short as it was read: what was there (any other error is one: said, the archive dropped)
+            changed.append(p)
+
+    def opened(p, size):  # its content, the file opened now: before its entry is written, so one gone is left out
+        chunks = content(p, size)
+        try:
+            return itertools.chain([next(chunks, b"")], chunks)
+        except FileNotFoundError:  # deleted since it was listed
+            changed.append(p)
     if one := single(name):  # x.gz holds one file
         if len(items) != 1 or not stat.S_ISREG(items[0][1].get("perm", 0)):
             raise OSError(f"{posixpath.basename(name)}: holds one file; for more, name it .tar{name[name.rindex('.'):]}")
         with one.open(out, "wb") as f:
             for c in content(join(d, items[0][0]), items[0][1].get("size", 0)):
                 f.write(c)
-        return
+        return changed
     tar = tarred(name)
     z = zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) if tar is None else tarfile.open(out, f"w:{tar}".rstrip(":"))
     with z:
@@ -423,6 +437,8 @@ def pack(src, d, items, out, tick):  # items (names in folder d of src, trees wh
                     continue
                 link = (b.get("target") or src.readlink(p)) if islink(b) else None
                 size = b.get("size", 0) if stat.S_ISREG(perm) else 0
+                if size and (chunks := opened(p, size)) is None:
+                    continue
                 if tar is None:  # zip: a link's target is its content (zip -y), a folder's name ends in /
                     when = max(time.localtime(b.get("mtime", 0))[:6], (1980, 1, 1, 0, 0, 0))  # zip starts in 1980
                     zi = zipfile.ZipInfo(rel + "/" * isdir(b), when)
@@ -431,7 +447,7 @@ def pack(src, d, items, out, tick):  # items (names in folder d of src, trees wh
                         z.writestr(zi, (link or "").encode(errors="surrogateescape"))
                         continue
                     with z.open(zi, "w") as f:
-                        for c in content(p, size):
+                        for c in chunks:
                             f.write(c)
                 else:
                     ti = tarfile.TarInfo(rel)
@@ -439,7 +455,8 @@ def pack(src, d, items, out, tick):  # items (names in folder d of src, trees wh
                     ti.mode, ti.mtime, ti.size, ti.linkname = perm & 0o7777, b.get("mtime", 0), size, link or ""
                     ti.uid, ti.gid = b.get("uid", 0), b.get("gid", 0)
                     ti.uname, ti.gname = b.get("user", ""), b.get("group", "")
-                    z.addfile(ti, Stream(content(p, size)) if size else None)
+                    z.addfile(ti, Stream(chunks) if size else None)
+    return changed
 
 
 def rm(fs, p, a=None):  # recursive; a link is removed, never followed

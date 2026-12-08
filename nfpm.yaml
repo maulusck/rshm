@@ -10,7 +10,8 @@ contents:
   - src: dist/rshm.pyz
     dst: /usr/bin/rshm
     file_info: {mode: 0755}
-depends: [python3, openssh-client]  # deb, apk
+depends: ["python3 (>= 3.9)", openssh-client]  # deb; an older python3 (Ubuntu 20.04, RHEL 8) refused at install
 overrides:
-  rpm: {depends: [python3, openssh-clients]}
+  rpm: {depends: [python3 >= 3.9, openssh-clients]}
+  apk: {depends: [python3, openssh-client]}  # every supported Alpine ships a newer one
   archlinux: {depends: [python, openssh]}

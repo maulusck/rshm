@@ -7,6 +7,10 @@ from .ssh import argv, last
 CHUNK, WINDOW = 32768, 64  # what OpenSSH's sftp uses: 2 MB in flight, and every server accepts 32 KB
 
 
+class Shrank(OSError):  # a file read shorter than its size said: changed as it was read
+    pass
+
+
 FX = {2: errno.ENOENT, 3: errno.EACCES, 8: errno.EOPNOTSUPP}  # SFTP v3 status -> errno
 
 
@@ -285,7 +289,7 @@ class SFTP:  # one session on the host's master: no remote shell, exact byte nam
                 while len(data) < n:  # short read: fetch the rest before handing it on
                     more = (r := s.call(5, h, *off64(o + len(data)), n - len(data))) and r.str()
                     if not more:
-                        raise OSError(f"{p}: file shrank while being read")
+                        raise Shrank(f"{p}: file shrank while being read")
                     data += more
                 yield data
         finally:  # stopped early (the writer failed, ^C): the replies still on their way are nobody's
